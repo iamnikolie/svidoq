@@ -5,7 +5,7 @@ go 1.26.0
 toolchain go1.27.3
 
 require (
-	github.com/go-sql-driver/mysql v1.10.1
+	github.com/go-sql-driver/mysql v1.11.0
 	github.com/pingcap/tidb/pkg/parser v0.0.0-20260910125911-470dbf70499c
 	github.com/spf13/cobra v1.10.2
 	github.com/stretchr/testify v1.12.1
