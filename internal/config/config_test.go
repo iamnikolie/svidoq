@@ -409,6 +409,20 @@ func TestLoadRefusesAConfigWritableByOthers(t *testing.T) {
 		_, err := Load(name)
 		assert.NoError(t, err, "mode %04o", mode)
 	}
+
+	// Whoever may write the profile directory or Home may swap the file.
+	for _, dir := range []string{filepath.Dir(path), filepath.Dir(filepath.Dir(path))} {
+		require.NoError(t, os.Chmod(dir, 0o777))
+
+		_, err := Load(name)
+		require.Error(t, err, "%s at 0777", dir)
+		assert.Contains(t, err.Error(), "writable by others")
+
+		require.NoError(t, os.Chmod(dir, 0o755))
+	}
+
+	_, err = Load(name)
+	assert.NoError(t, err, "directories at 0755")
 }
 
 func TestMaxTimeoutDefaultsAndNeverUndercutsTimeout(t *testing.T) {

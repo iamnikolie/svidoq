@@ -122,9 +122,10 @@ svidoq --config acme check
 | `timeout ... exceeds max_timeout ...; capped at ...` | `--timeout` above the environment's ceiling; the query ran with the ceiling |
 | `... sql_mode has ANSI_QUOTES, and a backslash next to double quotes ...` | the session's quoting is ambiguous to the parser; use single-quoted strings |
 | `... sql_mode includes ORACLE` (or `MSSQL`) | svidoq cannot parse that grammar; it refuses every statement on such a session |
+| `... character set gbk lets a backslash end a multibyte character ...` | the profile's `charset`/`collation` or the server's default is `big5`/`cp932`/`gb18030`/`gbk`/`sjis`; use `utf8mb4` |
 | `warning: ...: tls=false, queries and results cross the network in plain text` | the profile turned TLS off for a remote server; drop `tls=false` from `params` |
 | `allowCleartextPasswords ... refused without verified TLS` | add `tls=true` to `params`, or reach the server through `ssh:` |
-| `config ... is writable by others` | `chmod 600` the config; svidoq will not run its `password_command` as is |
+| `... is writable by others` / `... belongs to another user` | the config, its profile directory or `~/.svidoq` could be swapped by someone else; `chmod go-w` it (or fix the owner) |
 | `profile name ...: use letters, digits, ...` | a profile is a directory name under `~/.svidoq`, no `/` or `..` |
 | `connection failed` | network or credentials — run `check` to see which schemas are reachable |
 | `ssh tunnel: ... host key for ... is not in ...` | the SSH host is not in known_hosts; svidoq never adds a key — verify the printed fingerprint, then add it |
@@ -160,8 +161,9 @@ schemas:
 
 A direct connection to a remote host uses TLS when the server offers it
 (unverified); `tls=true` in `params` verifies the certificate, `tls=false`
-warns. `allowAllFiles` is always off. A config writable by group or others is
-refused.
+warns. `allowAllFiles` is always off. A client character set of `big5`,
+`cp932`, `gb18030`, `gbk` or `sjis` is refused. A config is refused when it, its
+profile directory or `~/.svidoq` is writable by group or others.
 
 `discover: true` on an environment makes every database the server shows the
 user a schema by its own name, so a new database needs no config edit; listed

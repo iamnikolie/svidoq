@@ -70,7 +70,10 @@ Executable comments (`/*! */`, `/*M! */`) are refused wherever they appear.
 `RELEASE_ALL_LOCKS`, `NEXTVAL`, `SETVAL` and `BENCHMARK` are refused. The
 statement is parsed in the session's own `sql_mode`, the way the server will
 read it; a session in `ORACLE` or `MSSQL` mode is refused, since the parser
-cannot follow that grammar.
+cannot follow that grammar. So is a client character set in which a backslash
+can end a multibyte character — `big5`, `cp932`, `gb18030`, `gbk`, `sjis` —
+whether the DSN asks for it or the server picks it: there the server and the
+parser would disagree on where a string ends. Use `utf8mb4`.
 
 **Layer 2 — the server refuses anyway.** Everything runs inside
 `START TRANSACTION READ ONLY`. If layer 1 ever let a table write through, MySQL
@@ -164,7 +167,8 @@ not live on disk: `password_command` reads it from a secret manager at query
 time, `password_env` names an environment variable, and `SVIDOQ_PASSWORD_<ENV>`
 is the last fallback. A literal `password` is used exactly as written — nothing
 is expanded, so a `$` in a generated password stays a `$`. The file is created
-0600, and a config writable by group or others is refused: its
+0600, and a config is refused when it, its profile directory or `~/.svidoq` is
+writable by group or others, or belongs to another user: its
 `password_command` runs as you. A profile name is a plain directory name
 (`A-Z a-z 0-9 . _ -`).
 

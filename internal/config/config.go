@@ -282,21 +282,33 @@ func Load(profile string) (*Config, error) {
 	return &cfg, nil
 }
 
-// checkMode refuses a config that someone else could have edited: its
-// password_command runs as this user. Windows has no such mode bits.
+// checkMode refuses a config that someone else could have edited or swapped:
+// its password_command runs as this user. That covers the file and the two
+// directories above it — the profile and Home — since whoever may write a
+// directory may replace the file in it. Each must belong to this user (or
+// root) and be writable by no one else. Windows has no such mode bits.
 func checkMode(path string) error {
 	if runtime.GOOS == "windows" {
 		return nil
 	}
 
-	info, err := os.Stat(path)
-	if err != nil {
-		return fmt.Errorf("stat config %s: %w", path, err)
-	}
+	profileDir := filepath.Dir(path)
 
-	if perm := info.Mode().Perm(); perm&0o022 != 0 {
-		return fmt.Errorf("config %s is writable by others (mode %04o); refusing to run what it says — run chmod 600 %s",
-			path, perm, path)
+	for _, p := range []string{path, profileDir, filepath.Dir(profileDir)} {
+		info, err := os.Stat(p)
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", p, err)
+		}
+
+		if perm := info.Mode().Perm(); perm&0o022 != 0 {
+			return fmt.Errorf("%s is writable by others (mode %04o); refusing the config %s, whose password_command "+
+				"would run as you — run chmod go-w %s", p, perm, path, p)
+		}
+
+		if uid, ok := owner(info); ok && uid != os.Getuid() && uid != 0 {
+			return fmt.Errorf("%s belongs to another user (uid %d); refusing the config %s, whose password_command "+
+				"would run as you", p, uid, path)
+		}
 	}
 
 	return nil
