@@ -299,3 +299,45 @@ func TestIntegrationCatalogLookupsSurviveNoBackslashEscapes(t *testing.T) {
 		t.Errorf("Query(%q) under NO_BACKSLASH_ESCAPES = %v, want ErrNotReadOnly", q, err)
 	}
 }
+
+// Open refuses a gbk DSN, but a server can still put a session in such a
+// character set (one that skips the client's handshake choice). runReadOnly
+// must notice from the session itself. The pool is swapped for one opened in
+// gbk to stand in for such a server.
+func TestIntegrationSessionInAMultibyteCharsetIsRefused(t *testing.T) {
+	db := testDB(t)
+
+	gbk, err := mysqldriver.ParseDSN(os.Getenv("SVIDOQ_TEST_DSN"))
+	if err != nil {
+		t.Fatalf("parse dsn: %v", err)
+	}
+
+	gbk.Collation = "gbk_chinese_ci"
+
+	if db.via != nil {
+		gbk.DialFunc = db.via.DialContext
+	}
+
+	connector, err := mysqldriver.NewConnector(gbk)
+	if err != nil {
+		t.Fatalf("connector: %v", err)
+	}
+
+	prev := db.db
+	db.db = sql.OpenDB(connector)
+
+	t.Cleanup(func() { _ = db.db.Close(); db.db = prev })
+
+	// The server reads 0xBF 0x5C as one gbk character and ends the string at
+	// the next quote: the UNION ... INTO OUTFILE is code to it.
+	q := "SELECT '\xbf\\' UNION SELECT 0x41 INTO OUTFILE '/tmp/svidoq-gbk' #'"
+
+	if err := Validate(q); err != nil {
+		t.Fatalf("fixture: Validate(%q) = %v; in UTF-8 the tail is one string", q, err)
+	}
+
+	_, err = db.Query(context.Background(), q, datasource.QueryOpts{Limit: 10, Timeout: 5 * time.Second})
+	if !errors.Is(err, ErrNotReadOnly) || !strings.Contains(err.Error(), "gbk") {
+		t.Fatalf("Query in a gbk session = %v, want a refusal naming gbk", err)
+	}
+}

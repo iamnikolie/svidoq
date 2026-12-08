@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
+	"strings"
 	"sync"
 	"time"
 
@@ -75,6 +77,10 @@ func Open(name, dsn string, connectTimeout time.Duration, via Transport) (db *DB
 
 	if connectTimeout > 0 {
 		cfg.Timeout = connectTimeout
+	}
+
+	if err := checkDSNCharsets(cfg); err != nil {
+		return nil, err
 	}
 
 	if via != nil {
@@ -153,6 +159,30 @@ func secureDirect(cfg *mysqldriver.Config) error {
 
 	if cfg.TLS == nil {
 		warnf("%s: tls=false, queries and results cross the network in plain text", host)
+	}
+
+	return nil
+}
+
+// checkDSNCharsets refuses a charset or collation parameter the validator
+// cannot lex in, before anything is dialled. runReadOnly checks the session
+// again, since the server has the last word on its character set.
+func checkDSNCharsets(cfg *mysqldriver.Config) error {
+	names := []string{cfg.Collation}
+
+	// The driver keeps the charset list unexported; its own DSN carries it.
+	if _, query, ok := strings.Cut(cfg.FormatDSN(), "?"); ok {
+		if params, err := url.ParseQuery(query); err == nil {
+			for _, v := range params["charset"] {
+				names = append(names, strings.Split(v, ",")...)
+			}
+		}
+	}
+
+	for _, name := range names {
+		if err := checkCharset(name); err != nil {
+			return fmt.Errorf("dsn: %w", err)
+		}
 	}
 
 	return nil
@@ -288,6 +318,14 @@ func (d *DB) runReadOnly(ctx context.Context, query string, opts datasource.Quer
 		return nil, err
 	}
 
+	// The server lexes the statement in the client character set, whatever
+	// the DSN asked for — a server may also ignore the handshake's choice.
+	for _, cs := range []string{sess.charsetClient, sess.charsetConnection} {
+		if err := checkCharset(cs); err != nil {
+			return nil, err
+		}
+	}
+
 	mode, err := sqlModeForParsing(sess.sqlMode)
 	if err != nil {
 		return nil, err
@@ -338,18 +376,21 @@ func (d *DB) runReadOnly(ctx context.Context, query string, opts datasource.Quer
 
 // session is what svidoq learns about a connection before running anything
 // on it: the id KILL QUERY needs, the version that picks the timeout
-// variable, and the sql_mode the statement will be lexed in.
+// variable, and the sql_mode and character set the statement will be lexed in.
 type session struct {
-	id      uint64
-	version string
-	sqlMode string
+	id                uint64
+	version           string
+	sqlMode           string
+	charsetClient     string
+	charsetConnection string
 }
 
 func probeSession(ctx context.Context, conn *sql.Conn) (session, error) {
 	var s session
 
-	err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID(), VERSION(), @@SESSION.sql_mode").
-		Scan(&s.id, &s.version, &s.sqlMode)
+	err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID(), VERSION(), @@SESSION.sql_mode,"+
+		" @@SESSION.character_set_client, @@SESSION.character_set_connection").
+		Scan(&s.id, &s.version, &s.sqlMode, &s.charsetClient, &s.charsetConnection)
 	if err != nil {
 		return session{}, fmt.Errorf("%w: %v", ErrConnectionFailed, err)
 	}

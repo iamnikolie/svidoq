@@ -1,6 +1,7 @@
 package mysql
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -144,5 +145,45 @@ func TestOpenRefusesAllowAllFiles(t *testing.T) {
 	db := openForTest(t, "u:p@tcp(127.0.0.1:3306)/billing?allowAllFiles=true", nil)
 	if db.conf.AllowAllFiles {
 		t.Error("Open kept allowAllFiles=true from the DSN")
+	}
+}
+
+// In big5, cp932, gb18030, gbk and sjis a backslash can be the second byte of
+// a character, so the server and the validator disagree on where a string
+// ends. A DSN asking for one of them is refused before anything is dialled.
+func TestOpenRefusesCharsetsWhereABackslashCanEndACharacter(t *testing.T) {
+	for _, dsn := range []string{
+		"u:p@tcp(127.0.0.1:3306)/billing?charset=gbk",
+		"u:p@tcp(127.0.0.1:3306)/billing?charset=utf8mb4,sjis",
+		"u:p@tcp(127.0.0.1:3306)/billing?charset=BIG5",
+		"u:p@tcp(127.0.0.1:3306)/billing?collation=gb18030_chinese_ci",
+		"u:p@tcp(127.0.0.1:3306)/billing?collation=cp932_japanese_ci",
+	} {
+		if _, err := Open("x", dsn, 0, nil); !errors.Is(err, ErrNotReadOnly) {
+			t.Errorf("Open(%q) = %v, want a refusal", dsn, err)
+		}
+	}
+
+	for _, dsn := range []string{
+		"u:p@tcp(127.0.0.1:3306)/billing?charset=utf8mb4",
+		"u:p@tcp(127.0.0.1:3306)/billing?charset=latin1",
+		"u:p@tcp(127.0.0.1:3306)/billing?collation=utf8mb4_unicode_ci",
+		"u:p@tcp(127.0.0.1:3306)/billing?collation=ujis_japanese_ci",
+	} {
+		openForTest(t, dsn, nil)
+	}
+}
+
+func TestCheckCharset(t *testing.T) {
+	for _, cs := range []string{"gbk", "GBK", "big5", "cp932", "gb18030", "sjis", "sjis_bin", " gbk "} {
+		if err := checkCharset(cs); !errors.Is(err, ErrNotReadOnly) {
+			t.Errorf("checkCharset(%q) = %v, want ErrNotReadOnly", cs, err)
+		}
+	}
+
+	for _, cs := range []string{"utf8mb4", "utf8mb3", "utf8", "latin1", "ascii", "binary", "ujis", "euckr", "gb2312", ""} {
+		if err := checkCharset(cs); err != nil {
+			t.Errorf("checkCharset(%q) = %v, want nil", cs, err)
+		}
 	}
 }

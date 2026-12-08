@@ -221,6 +221,38 @@ func sqlModeForParsing(sessionMode string) (pmysql.SQLMode, error) {
 	return mode, nil
 }
 
+// backslashTrailCharsets are the character sets in which 0x5C, a backslash
+// on its own, can be the second byte of a multibyte character. A server whose
+// client character set is one of them reads 0xBF 0x5C as one character and
+// ends a string at the quote after it, where the parser — which reads bytes as
+// UTF-8 — sees an escaped quote and keeps the string open. What sits between
+// is code to the server and text to the validator, so such a session is
+// refused outright.
+var backslashTrailCharsets = map[string]bool{
+	"big5":    true,
+	"cp932":   true,
+	"gb18030": true,
+	"gbk":     true,
+	"sjis":    true,
+}
+
+// checkCharset refuses a character set, or a collation of one, that the
+// validator cannot lex the way the server does. A collation is named after
+// its character set: gbk_chinese_ci.
+func checkCharset(name string) error {
+	cs := strings.ToLower(strings.TrimSpace(name))
+	if i := strings.IndexByte(cs, '_'); i > 0 {
+		cs = cs[:i]
+	}
+
+	if backslashTrailCharsets[cs] {
+		return fmt.Errorf("%w: character set %s lets a backslash end a multibyte character, so the server "+
+			"and the validator would read string literals differently; use utf8mb4", ErrNotReadOnly, cs)
+	}
+
+	return nil
+}
+
 // stmtKind names the rejected statement in the error, because "not read-only"
 // alone leaves the caller guessing which part of a long query was the problem.
 func stmtKind(n ast.StmtNode) string {
