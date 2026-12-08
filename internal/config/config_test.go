@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -362,6 +363,86 @@ schemas:
 func TestNoProfileIsNotAPathTraversal(t *testing.T) {
 	_, err := Dir("")
 	require.ErrorIs(t, err, ErrNoProfile)
+}
+
+// A profile name comes from --config or SVIDOQ_CONFIG, which a prompt can
+// steer. It must name a directory under SVIDOQ_HOME and nothing else, or a
+// planted config.yaml elsewhere would run its password_command.
+func TestProfileNameCannotLeaveHome(t *testing.T) {
+	t.Setenv("SVIDOQ_HOME", t.TempDir())
+
+	for _, name := range []string{"..", ".", "../other", "a/b", "/etc", `a\b`, "a b", "~"} {
+		_, err := Dir(name)
+		assert.Error(t, err, "Dir(%q) must be refused", name)
+
+		_, err = Load(name)
+		assert.Error(t, err, "Load(%q) must be refused", name)
+	}
+
+	for _, name := range []string{"acme", "acme-prod", "acme_2", "acme.eu"} {
+		_, err := Dir(name)
+		assert.NoError(t, err, "Dir(%q)", name)
+	}
+}
+
+// A config writable by others is a command anyone could rewrite.
+func TestLoadRefusesAConfigWritableByOthers(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no unix mode bits")
+	}
+
+	name := write(t, "acme", sample)
+	path, err := Path(name)
+	require.NoError(t, err)
+
+	for _, mode := range []os.FileMode{0o620, 0o602, 0o666} {
+		require.NoError(t, os.Chmod(path, mode))
+
+		_, err := Load(name)
+		require.Error(t, err, "mode %04o", mode)
+		assert.Contains(t, err.Error(), "writable by others")
+	}
+
+	for _, mode := range []os.FileMode{0o600, 0o644} {
+		require.NoError(t, os.Chmod(path, mode))
+
+		_, err := Load(name)
+		assert.NoError(t, err, "mode %04o", mode)
+	}
+}
+
+func TestMaxTimeoutDefaultsAndNeverUndercutsTimeout(t *testing.T) {
+	cfg, err := Load(write(t, "acme", `
+default_env: prod
+environments:
+  prod:
+    host: db.internal
+    user: readonly
+    password: x
+  slow:
+    host: db.internal
+    user: readonly
+    password: x
+    timeout: 10m
+  capped:
+    host: db.internal
+    user: readonly
+    password: x
+    max_timeout: 1m
+schemas:
+  billing: {}
+`))
+	require.NoError(t, err)
+
+	for env, want := range map[string]time.Duration{
+		"prod":   DefaultMaxTimeout,
+		"slow":   10 * time.Minute,
+		"capped": time.Minute,
+	} {
+		tgt, err := cfg.Resolve(env, "billing")
+		require.NoError(t, err)
+		assert.Equal(t, want, tgt.MaxTimeout, env)
+	}
 }
 
 const discovering = `

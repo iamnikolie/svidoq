@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,10 +36,14 @@ const (
 	DefaultLimit    = 200
 	DefaultMaxLimit = 5000
 	DefaultTimeout  = 30 * time.Second
-	ConnectTimeout  = 10 * time.Second
-	DefaultPort     = 3306
-	DefaultDriver   = "mysql"
-	DefaultSSHPort  = 22
+	// DefaultMaxTimeout is the longest --timeout an environment allows when it
+	// sets no max_timeout: a statement holding locks or load on a production
+	// server is bounded even when the caller asks for more.
+	DefaultMaxTimeout = 5 * time.Minute
+	ConnectTimeout    = 10 * time.Second
+	DefaultPort       = 3306
+	DefaultDriver     = "mysql"
+	DefaultSSHPort    = 22
 
 	// DefaultKnownHosts is where an ssh block's host key is looked up when it
 	// names no known_hosts file of its own.
@@ -91,6 +96,8 @@ type Environment struct {
 	Limit    int           `yaml:"limit"`
 	MaxLimit int           `yaml:"max_limit"`
 	Timeout  time.Duration `yaml:"timeout"`
+	// MaxTimeout caps --timeout the way MaxLimit caps --limit.
+	MaxTimeout time.Duration `yaml:"max_timeout"`
 
 	// Discover makes every database the server shows this user a schema, with
 	// no entry per database: the grant, not the file, decides what is
@@ -150,6 +157,7 @@ type Target struct {
 	Limit       int
 	MaxLimit    int
 	Timeout     time.Duration
+	MaxTimeout  time.Duration
 
 	// SSH is the hop the connection is forwarded through, nil for a direct
 	// connection. Defaults are filled in.
@@ -173,10 +181,19 @@ func Home() (string, error) {
 	return filepath.Join(u, ".svidoq"), nil
 }
 
+// profileName is what a profile may be called: one directory under Home, so
+// a name from --config or SVIDOQ_CONFIG can never reach a config.yaml (and its
+// password_command) somewhere else on disk.
+var profileName = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
 // Dir returns a profile's directory.
 func Dir(profile string) (string, error) {
 	if profile == "" {
 		return "", ErrNoProfile
+	}
+
+	if !profileName.MatchString(profile) || profile == "." || profile == ".." {
+		return "", fmt.Errorf("profile name %q: use letters, digits, '.', '_' and '-' only", profile)
 	}
 
 	base, err := Home()
@@ -242,6 +259,10 @@ func Load(profile string) (*Config, error) {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
 
+	if err := checkMode(path); err != nil {
+		return nil, err
+	}
+
 	var cfg Config
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
@@ -259,6 +280,26 @@ func Load(profile string) (*Config, error) {
 	}
 
 	return &cfg, nil
+}
+
+// checkMode refuses a config that someone else could have edited: its
+// password_command runs as this user. Windows has no such mode bits.
+func checkMode(path string) error {
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat config %s: %w", path, err)
+	}
+
+	if perm := info.Mode().Perm(); perm&0o022 != 0 {
+		return fmt.Errorf("config %s is writable by others (mode %04o); refusing to run what it says — run chmod 600 %s",
+			path, perm, path)
+	}
+
+	return nil
 }
 
 // Profile returns the loaded profile name.
@@ -447,10 +488,19 @@ func (c *Config) target(e Environment, envName, schema string, s Schema) (*Targe
 		Limit:       firstPositive(e.Limit, DefaultLimit),
 		MaxLimit:    firstPositive(e.MaxLimit, DefaultMaxLimit),
 		Timeout:     e.Timeout,
+		MaxTimeout:  e.MaxTimeout,
 	}
 
 	if t.Timeout <= 0 {
 		t.Timeout = DefaultTimeout
+	}
+
+	if t.MaxTimeout <= 0 {
+		t.MaxTimeout = DefaultMaxTimeout
+	}
+
+	if t.MaxTimeout < t.Timeout {
+		t.MaxTimeout = t.Timeout
 	}
 
 	if t.MaxLimit < t.Limit {

@@ -1,7 +1,8 @@
 # svidoq — read-only SQL (agent reference)
 
 `svidoq` runs a single read-only statement against a configured database and
-prints the result. A write cannot reach the database through it.
+prints the result. A write is refused twice: by a parser allowlist, then by a
+read-only transaction on the server.
 
 ## Shape of an invocation
 
@@ -45,7 +46,7 @@ about where a result came from. `--quiet` suppresses it.
 | `--env <name>` | environment within the profile |
 | `--json` / `--format table\|json\|csv\|tsv` | output format; default `table` |
 | `--limit N` | row cap for this query; clamped at the environment's `max_limit` |
-| `--timeout 10s` | per-query deadline; enforced on the server (`max_statement_time` / `MAX_EXECUTION_TIME`, else `KILL QUERY`) |
+| `--timeout 10s` | per-query deadline; enforced on the server (`max_statement_time` / `MAX_EXECUTION_TIME`, else `KILL QUERY`); clamped at the environment's `max_timeout` (default 5m) |
 | `--quiet` | no target line, no row count on stderr |
 
 ## What is accepted
@@ -57,11 +58,19 @@ Rejected, with the reason named: every write and DDL, `GRANT`/`REVOKE`, `SET`,
 `USE`, `CALL`, `LOAD DATA`, `FLUSH`, `KILL`, transaction control, multiple
 statements separated by `;`, `SELECT ... INTO OUTFILE/DUMPFILE` (writes to the
 server's filesystem), and locking reads `FOR UPDATE` / `FOR SHARE` /
-`LOCK IN SHARE MODE` (they change nothing but stall every writer).
+`LOCK IN SHARE MODE` (they change nothing but stall every writer) — at any
+depth: a subquery, a CTE, a `UNION` branch. Also refused: executable comments
+`/*! ... */` and `/*M! ... */` anywhere in the text, even inside a string
+(rewrite the query without them); `EXPLAIN` over anything but a read
+(`EXPLAIN ANALYZE` executes its statement); the functions `LOAD_FILE`,
+`GET_LOCK`, `RELEASE_LOCK`, `RELEASE_ALL_LOCKS`, `NEXTVAL`, `SETVAL`,
+`BENCHMARK`.
 
-The check is a real SQL parse, not a prefix match, so `SELECT`-shaped
-statements that are not reads are caught. Everything then runs inside
-`START TRANSACTION READ ONLY`, so the server refuses a write independently.
+The check is a real SQL parse, not a prefix match, in the session's own
+`sql_mode`, so `SELECT`-shaped statements that are not reads are caught.
+Everything then runs inside `START TRANSACTION READ ONLY`, so the server
+refuses a table write independently. File writes, locks and side-effect
+functions are not table writes: only the parse stops them.
 
 ## Working with results
 
@@ -110,6 +119,13 @@ svidoq --config acme check
 | `query timed out after Ns: client deadline, KILL QUERY sent` | same, stopped by `KILL QUERY`; nothing is left running |
 | `... KILL QUERY <id> failed ...; check PROCESSLIST` | the statement may still be running on the server — look for it in `information_schema.PROCESSLIST` |
 | `warning: server ... has no statement timeout` | old server; `--timeout` falls back to `KILL QUERY` only |
+| `timeout ... exceeds max_timeout ...; capped at ...` | `--timeout` above the environment's ceiling; the query ran with the ceiling |
+| `... sql_mode has ANSI_QUOTES, and a backslash next to double quotes ...` | the session's quoting is ambiguous to the parser; use single-quoted strings |
+| `... sql_mode includes ORACLE` (or `MSSQL`) | svidoq cannot parse that grammar; it refuses every statement on such a session |
+| `warning: ...: tls=false, queries and results cross the network in plain text` | the profile turned TLS off for a remote server; drop `tls=false` from `params` |
+| `allowCleartextPasswords ... refused without verified TLS` | add `tls=true` to `params`, or reach the server through `ssh:` |
+| `config ... is writable by others` | `chmod 600` the config; svidoq will not run its `password_command` as is |
+| `profile name ...: use letters, digits, ...` | a profile is a directory name under `~/.svidoq`, no `/` or `..` |
 | `connection failed` | network or credentials — run `check` to see which schemas are reachable |
 | `ssh tunnel: ... host key for ... is not in ...` | the SSH host is not in known_hosts; svidoq never adds a key — verify the printed fingerprint, then add it |
 | `ssh tunnel: ... HOST KEY MISMATCH ...` | known_hosts holds a different key for the SSH host — stop and find out why |
@@ -133,6 +149,7 @@ environments:
     limit: 200
     max_limit: 5000
     timeout: 30s
+    max_timeout: 5m          # ceiling for --timeout
 
 schemas:
   billing:
@@ -140,6 +157,11 @@ schemas:
   analytics:
     host: analytics-db.internal    # overrides only what differs
 ```
+
+A direct connection to a remote host uses TLS when the server offers it
+(unverified); `tls=true` in `params` verifies the certificate, `tls=false`
+warns. `allowAllFiles` is always off. A config writable by group or others is
+refused.
 
 `discover: true` on an environment makes every database the server shows the
 user a schema by its own name, so a new database needs no config edit; listed

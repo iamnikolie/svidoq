@@ -38,7 +38,8 @@ deadline, and a truncated result says so.
 there is no default — and every query prints the workspace, environment and
 database it resolved to.
 
-**Writes cannot get through.** Two independent layers, below.
+**Writes are refused twice.** Two independent layers, below — each covers
+something the other does not, so read what each one stops.
 
 If you can provision a `SELECT`-only database user, do that too: a grant is
 stronger than any client-side check, because it holds for every client. This
@@ -50,18 +51,36 @@ you do not own — and for the three problems a grant does not solve at all.
 **Layer 1 — the statement is parsed.** Not prefix-matched, parsed, with the
 TiDB MySQL parser. Only `SELECT`, set operations, read `WITH`, `SHOW`,
 `DESCRIBE` and `EXPLAIN` node types are accepted, and only one statement per
-call. That catches what a `^SELECT` check waves through:
+call. Every node is checked, not just the top one — each branch of a
+`UNION`/`INTERSECT`/`EXCEPT`, every subquery and CTE, the statement under
+`EXPLAIN`. That catches what a `^SELECT` check waves through:
 
 ```
 SELECT * FROM t INTO OUTFILE '/tmp/x'    → writes to the server's filesystem
 SELECT 1; DROP TABLE t                   → two statements, one of them fatal
 SELECT * FROM t FOR UPDATE               → changes nothing, stalls every writer
+SELECT 1 UNION SELECT a FROM t INTO ...  → the same, hidden in a branch
+SELECT 1 /*M! INTO OUTFILE '/tmp/x' */   → a comment to the parser, code to MariaDB
+EXPLAIN ANALYZE DELETE FROM t            → executes the DELETE it explains
+SELECT GET_LOCK('x', 10)                 → a lock that outlives the statement
 ```
 
+Executable comments (`/*! */`, `/*M! */`) are refused wherever they appear.
+`EXPLAIN` is accepted over reads only. `LOAD_FILE`, `GET_LOCK`, `RELEASE_LOCK`,
+`RELEASE_ALL_LOCKS`, `NEXTVAL`, `SETVAL` and `BENCHMARK` are refused. The
+statement is parsed in the session's own `sql_mode`, the way the server will
+read it; a session in `ORACLE` or `MSSQL` mode is refused, since the parser
+cannot follow that grammar.
+
 **Layer 2 — the server refuses anyway.** Everything runs inside
-`START TRANSACTION READ ONLY`. If layer 1 ever let something through, MySQL
+`START TRANSACTION READ ONLY`. If layer 1 ever let a table write through, MySQL
 rejects it with error 1792. The two layers share no code, and the integration
 suite verifies layer 2 by deliberately bypassing layer 1.
+
+Layer 2 stops writes to **tables**. A file written with `INTO OUTFILE`, a lock,
+a sequence advanced — none of these is a transactional write, so layer 1 alone
+stands in their way. That is one more reason to pair svidoq with a
+`SELECT`-only grant without the `FILE` privilege where you can.
 
 ## The timeout is enforced on the server
 
@@ -126,6 +145,7 @@ environments:
     limit: 200        # default rows per query
     max_limit: 5000   # ceiling for --limit
     timeout: 30s
+    max_timeout: 5m   # ceiling for --timeout (default 5m)
   staging:
     host: db-staging.internal
     user: readonly
@@ -144,7 +164,16 @@ not live on disk: `password_command` reads it from a secret manager at query
 time, `password_env` names an environment variable, and `SVIDOQ_PASSWORD_<ENV>`
 is the last fallback. A literal `password` is used exactly as written — nothing
 is expanded, so a `$` in a generated password stays a `$`. The file is created
-0600.
+0600, and a config writable by group or others is refused: its
+`password_command` runs as you. A profile name is a plain directory name
+(`A-Z a-z 0-9 . _ -`).
+
+A direct connection to another machine uses TLS whenever the server offers it
+— encrypted, though the certificate is not verified, since a managed
+database's CA is rarely in the system store. Put `tls=true` in `params` to
+verify it. `tls=false` is honoured with a warning on stderr;
+`allowCleartextPasswords` is refused unless TLS is verified; `allowAllFiles`
+is always off. Loopback, unix sockets and SSH tunnels are left as they are.
 
 ### Discovery
 
@@ -269,7 +298,7 @@ Run `svidoq skill` for the full agent reference.
 | `--format table\|json\|csv\|tsv` | Output format (default `table`) |
 | `--json` | Alias for `--format json` |
 | `--limit N` | Row cap for this query, clamped at the environment's `max_limit` |
-| `--timeout 10s` | Per-query deadline, enforced on the server (see above) |
+| `--timeout 10s` | Per-query deadline, enforced on the server (see above), clamped at the environment's `max_timeout` |
 | `--quiet` | Suppress the target line and row count on stderr |
 
 ## Supported databases
