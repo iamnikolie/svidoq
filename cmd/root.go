@@ -37,9 +37,10 @@ var rootCmd = &cobra.Command{
 	Long: `svidoq — read-only SQL for agents.
 
 A witness sees everything and changes nothing. Every statement is parsed and
-allowlisted before it is sent, and then runs inside a read-only transaction, so
-a write cannot reach the database through this tool. Results are capped and
-timed so a careless query cannot flood a context window or pin a server.
+allowlisted before it is sent — which keeps out file writes, locks and
+side-effect functions — and then runs inside a read-only transaction, which
+refuses any table write again. Results are capped and timed so a careless
+query cannot flood a context window or pin a server.
 
 One profile is one workspace (a job, a client). Inside it, an environment is a
 server and a schema is a database on that server:
@@ -108,13 +109,20 @@ func announce(t *config.Target) {
 }
 
 // queryTimeout returns the per-query deadline: the flag when given, else the
-// environment's configured value.
+// environment's configured value. A flag above the environment's max_timeout
+// is clamped, with a notice, the way rowLimit clamps --limit.
 func queryTimeout(t *config.Target) time.Duration {
-	if timeoutFlag > 0 {
-		return timeoutFlag
+	if timeoutFlag <= 0 {
+		return t.Timeout
 	}
 
-	return t.Timeout
+	if t.MaxTimeout > 0 && timeoutFlag > t.MaxTimeout {
+		fmt.Fprintf(stderr, "timeout %s exceeds max_timeout for %s; capped at %s\n", timeoutFlag, t.Env, t.MaxTimeout)
+
+		return t.MaxTimeout
+	}
+
+	return timeoutFlag
 }
 
 // rowLimit returns the row cap: the flag when given, else the environment's

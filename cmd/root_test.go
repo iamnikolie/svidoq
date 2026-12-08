@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"testing"
 	"time"
 
@@ -54,4 +55,27 @@ func TestQueryTimeoutPrefersFlag(t *testing.T) {
 
 	timeoutFlag = 2 * time.Second
 	assert.Equal(t, 2*time.Second, queryTimeout(target))
+}
+
+// Clamped like --limit: a statement holding locks on production stays bounded
+// whatever the caller asks for.
+func TestQueryTimeoutClampsAtMax(t *testing.T) {
+	target := &config.Target{Env: "prod", Timeout: 30 * time.Second, MaxTimeout: time.Minute}
+
+	var errOut bytes.Buffer
+
+	oldErr := stderr
+	stderr = &errOut
+
+	t.Cleanup(func() { timeoutFlag, stderr = 0, oldErr })
+
+	timeoutFlag = time.Hour
+	assert.Equal(t, time.Minute, queryTimeout(target))
+	assert.Contains(t, errOut.String(), "capped at 1m0s")
+
+	errOut.Reset()
+
+	timeoutFlag = 45 * time.Second
+	assert.Equal(t, 45*time.Second, queryTimeout(target))
+	assert.Empty(t, errOut.String())
 }

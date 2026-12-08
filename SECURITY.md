@@ -29,8 +29,15 @@ Known and by design rather than vulnerabilities:
   the agent a `SELECT`-only database user, do: a grant is enforced by the
   server for every client, and cannot be bypassed by any bug in this code. Both
   layers here exist for the case where you cannot.
+- **Layer 2 stops table writes only.** `INTO OUTFILE`, locks and functions
+  with side effects are not transactional writes; the parser alone refuses
+  them. It parses in the session's `sql_mode` and refuses client character
+  sets in which a backslash can end a multibyte character (`big5`, `cp932`,
+  `gb18030`, `gbk`, `sjis`), the two things that change where a string literal
+  ends.
 - **Credentials live in the profile.** `~/.svidoq/<profile>/config.yaml` is
-  created 0600, and `password_command` keeps the secret out of the file
+  created 0600 (svidoq refuses it, its directory or `~/.svidoq` when writable
+  by group or others), and `password_command` keeps the secret out of the file
   entirely, but anyone who can read your home directory can read whatever is
   there and run the same commands you can.
 - **`password_command` runs a shell command** from your own config file. It is
