@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"context"
+	"crypto/tls"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -34,9 +35,17 @@ type DB struct {
 	// noServerCap skips the server-side cap, so an integration test can prove
 	// the KILL QUERY path on its own.
 	noServerCap bool
+	// noValidate skips layer 1 inside runReadOnly, so an integration test can
+	// prove the read-only transaction refuses a write on its own. Nothing
+	// outside a test sets it.
+	noValidate bool
 
 	// via carries every connection when set, and is closed with the pool.
 	via Transport
+
+	// conf is the driver configuration the pool was opened with, after
+	// svidoq's overrides, so tests can assert what a DSN could not re-enable.
+	conf *mysqldriver.Config
 }
 
 // Transport carries connections to the server another way than a direct
@@ -86,6 +95,17 @@ func Open(name, dsn string, connectTimeout time.Duration, via Transport) (db *DB
 	// server's own parsing. Keep statements going over the wire as written.
 	cfg.InterpolateParams = false
 
+	// LOAD DATA LOCAL lets the server ask for any file on this machine, in
+	// answer to any statement. svidoq never sends LOAD DATA, so nothing it
+	// does needs the server to read a local file.
+	cfg.AllowAllFiles = false
+
+	if via == nil {
+		if err := secureDirect(cfg); err != nil {
+			return nil, err
+		}
+	}
+
 	connector, err := mysqldriver.NewConnector(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("build connector: %w", err)
@@ -97,7 +117,56 @@ func Open(name, dsn string, connectTimeout time.Duration, via Transport) (db *DB
 	pool.SetMaxOpenConns(2)
 	pool.SetMaxIdleConns(1)
 
-	return &DB{name: name, db: pool, multiStmt: cfg.MultiStatements, via: via}, nil
+	return &DB{name: name, db: pool, multiStmt: cfg.MultiStatements, via: via, conf: cfg}, nil
+}
+
+// secureDirect sets transport security for a connection that does not go
+// through an SSH tunnel. A server on loopback is left alone. Otherwise a DSN
+// that says nothing about TLS gets it opportunistically — encrypted whenever
+// the server offers TLS, without certificate verification, since a managed
+// database's CA is rarely in the system store and a verified default would
+// break those profiles. An explicit tls= is honoured, with a warning when it
+// leaves the link in plain text. A cleartext password is refused unless the
+// link is verified TLS.
+func secureDirect(cfg *mysqldriver.Config) error {
+	host, _, err := net.SplitHostPort(cfg.Addr)
+	if err != nil {
+		host = cfg.Addr
+	}
+
+	if cfg.Net == "unix" || isLoopback(host) {
+		return nil
+	}
+
+	if cfg.TLS == nil && cfg.TLSConfig == "" {
+		cfg.TLS = &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12} //nolint:gosec // opportunistic by design
+		cfg.AllowFallbackToPlaintext = true
+		cfg.TLSConfig = "preferred"
+	}
+
+	verified := cfg.TLS != nil && !cfg.TLS.InsecureSkipVerify && !cfg.AllowFallbackToPlaintext
+
+	if cfg.AllowCleartextPasswords && !verified {
+		return errors.New("allowCleartextPasswords sends the password as written: refused without verified TLS " +
+			"(tls=true) or an ssh tunnel")
+	}
+
+	if cfg.TLS == nil {
+		warnf("%s: tls=false, queries and results cross the network in plain text", host)
+	}
+
+	return nil
+}
+
+// isLoopback reports whether host names this machine.
+func isLoopback(host string) bool {
+	if host == "localhost" {
+		return true
+	}
+
+	ip := net.ParseIP(host)
+
+	return ip != nil && ip.IsLoopback()
 }
 
 // checkTransportable refuses what a forwarded connection cannot honour. An SSH
@@ -160,28 +229,43 @@ func (d *DB) Explain(ctx context.Context, query string, opts datasource.QueryOpt
 
 // Tables lists the tables of the connected database, optionally LIKE-filtered.
 func (d *DB) Tables(ctx context.Context, like string, opts datasource.QueryOpts) (*datasource.Result, error) {
-	q := "SELECT table_name, table_type, table_rows, engine" +
-		" FROM information_schema.tables WHERE table_schema = DATABASE()"
+	q, args := tablesQuery(like)
 
-	if like != "" {
-		q += " AND table_name LIKE " + quoteLiteral(like)
-	}
-
-	return d.runReadOnly(ctx, q+" ORDER BY table_name", opts)
+	return d.runReadOnly(ctx, q, opts, args...)
 }
 
 // Describe returns column metadata for one table.
 func (d *DB) Describe(ctx context.Context, table string, opts datasource.QueryOpts) (*datasource.Result, error) {
-	q := "SELECT column_name, column_type, is_nullable, column_key, column_default, extra" +
-		" FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = " +
-		quoteLiteral(table) + " ORDER BY ordinal_position"
+	q, args := describeQuery(table)
 
-	return d.runReadOnly(ctx, q, opts)
+	return d.runReadOnly(ctx, q, opts, args...)
+}
+
+// tablesQuery and describeQuery keep the caller's text out of the SQL: it
+// travels as a parameter of a server-side prepared statement, so no quoting
+// rule — and no sql_mode or character set that changes one — is involved.
+func tablesQuery(like string) (string, []any) {
+	q := "SELECT table_name, table_type, table_rows, engine" +
+		" FROM information_schema.tables WHERE table_schema = DATABASE()"
+
+	if like == "" {
+		return q + " ORDER BY table_name", nil
+	}
+
+	return q + " AND table_name LIKE ? ORDER BY table_name", []any{like}
+}
+
+func describeQuery(table string) (string, []any) {
+	return "SELECT column_name, column_type, is_nullable, column_key, column_default, extra" +
+		" FROM information_schema.columns WHERE table_schema = DATABASE() AND table_name = ?" +
+		" ORDER BY ordinal_position", []any{table}
 }
 
 // runReadOnly is the only path to the server. Every caller goes through it, so
-// the read-only transaction and the timeouts cannot be forgotten at a call site.
-func (d *DB) runReadOnly(ctx context.Context, query string, opts datasource.QueryOpts) (*datasource.Result, error) {
+// the validator, the read-only transaction and the timeouts cannot be
+// forgotten at a call site. The statement is validated here again in the
+// session's own sql_mode, which decides how the server will lex it.
+func (d *DB) runReadOnly(ctx context.Context, query string, opts datasource.QueryOpts, args ...any) (*datasource.Result, error) {
 	if opts.Timeout > 0 {
 		var cancel context.CancelFunc
 
@@ -197,12 +281,32 @@ func (d *DB) runReadOnly(ctx context.Context, query string, opts datasource.Quer
 	}
 	defer conn.Close()
 
+	probeStart := time.Now()
+
+	sess, err := probeSession(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
+
+	mode, err := sqlModeForParsing(sess.sqlMode)
+	if err != nil {
+		return nil, err
+	}
+
+	if !d.noValidate {
+		if err := validate(query, mode); err != nil {
+			return nil, err
+		}
+	}
+
 	var connID uint64
 
 	if opts.Timeout > 0 {
-		if connID, err = d.capStatementTime(ctx, conn, opts.Timeout); err != nil {
+		if err := d.capStatementTime(ctx, conn, sess, probeStart); err != nil {
 			return nil, err
 		}
+
+		connID = sess.id
 	}
 
 	tx, err := conn.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -211,7 +315,7 @@ func (d *DB) runReadOnly(ctx context.Context, query string, opts datasource.Quer
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rows, err := tx.QueryContext(ctx, query)
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, d.queryError(ctx, err, connID, opts.Timeout)
 	}
@@ -232,49 +336,58 @@ func (d *DB) runReadOnly(ctx context.Context, query string, opts datasource.Quer
 	}, nil
 }
 
-// capStatementTime sets the server-side statement cap for this connection and
-// returns the connection id, which KILL QUERY needs if the client deadline
-// fires first. It runs before BeginTx: SET is issued by svidoq itself, never
-// by the user, so the validator's SET ban does not apply.
-func (d *DB) capStatementTime(ctx context.Context, conn *sql.Conn, timeout time.Duration) (uint64, error) {
-	var (
-		id      uint64
-		version string
-	)
+// session is what svidoq learns about a connection before running anything
+// on it: the id KILL QUERY needs, the version that picks the timeout
+// variable, and the sql_mode the statement will be lexed in.
+type session struct {
+	id      uint64
+	version string
+	sqlMode string
+}
 
-	probeStart := time.Now()
+func probeSession(ctx context.Context, conn *sql.Conn) (session, error) {
+	var s session
 
-	if err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID(), VERSION()").Scan(&id, &version); err != nil {
-		return 0, fmt.Errorf("%w: %v", ErrConnectionFailed, err)
+	err := conn.QueryRowContext(ctx, "SELECT CONNECTION_ID(), VERSION(), @@SESSION.sql_mode").
+		Scan(&s.id, &s.version, &s.sqlMode)
+	if err != nil {
+		return session{}, fmt.Errorf("%w: %v", ErrConnectionFailed, err)
 	}
 
+	return s, nil
+}
+
+// capStatementTime sets the server-side statement cap for this connection. It
+// runs before BeginTx: SET is issued by svidoq itself, never by the user, so
+// the validator's SET ban does not apply.
+func (d *DB) capStatementTime(ctx context.Context, conn *sql.Conn, sess session, probeStart time.Time) error {
 	// The server starts counting when the statement starts, the client when
 	// the connection was requested. Over a slow link the connect and the two
 	// round trips still to come (SET, BEGIN) eat a real share of the budget.
-	left := timeout
+	left := time.Duration(0)
 	if deadline, ok := ctx.Deadline(); ok {
 		left = time.Until(deadline) - 2*time.Since(probeStart)
 	}
 
 	if d.noServerCap || left <= 0 {
-		return id, nil
+		return nil
 	}
 
-	stmt := timeoutStatement(version, serverCap(left))
+	stmt := timeoutStatement(sess.version, serverCap(left))
 
 	if _, err := conn.ExecContext(ctx, stmt); err != nil {
 		if !isUnknownVariable(err) {
-			return 0, fmt.Errorf("set statement timeout: %w", err)
+			return fmt.Errorf("set statement timeout: %w", err)
 		}
 
 		// An old server without either variable. The query still runs, and
 		// KILL QUERY after the client deadline stops it — but say so.
 		d.capWarned.Do(func() {
-			warnf("server %s has no statement timeout (%v); --timeout is enforced by KILL QUERY only", version, err)
+			warnf("server %s has no statement timeout (%v); --timeout is enforced by KILL QUERY only", sess.version, err)
 		})
 	}
 
-	return id, nil
+	return nil
 }
 
 // queryError maps a failed query. When the client deadline (or a cancel) got

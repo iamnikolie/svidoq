@@ -20,21 +20,6 @@ func TestNormalizeCell(t *testing.T) {
 	}
 }
 
-func TestQuoteLiteral(t *testing.T) {
-	cases := map[string]string{
-		"invoices":   "'invoices'",
-		"it's":       `'it\'s'`,
-		`back\slash`: `'back\\slash'`,
-		"":           "''",
-	}
-
-	for in, want := range cases {
-		if got := quoteLiteral(in); got != want {
-			t.Errorf("quoteLiteral(%q) = %s, want %s", in, got, want)
-		}
-	}
-}
-
 // A DSN carrying multiStatements=true is common in application configs that
 // get copied into a profile. The driver must strip it: two statements in one
 // call is exactly the shape the validator exists to refuse, and defence in

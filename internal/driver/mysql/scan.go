@@ -53,23 +53,3 @@ func scanRows(rows *sql.Rows, limit int) (cols []string, out []map[string]any, t
 
 	return cols, out, truncated, nil
 }
-
-// quoteLiteral single-quotes a string for an information_schema lookup,
-// escaping backslashes and quotes. Only table names and LIKE patterns pass
-// through it, and the resulting query still runs inside the read-only
-// transaction.
-func quoteLiteral(s string) string {
-	out := make([]byte, 0, len(s)+2)
-	out = append(out, '\'')
-
-	for i := 0; i < len(s); i++ {
-		switch s[i] {
-		case '\'', '\\':
-			out = append(out, '\\', s[i])
-		default:
-			out = append(out, s[i])
-		}
-	}
-
-	return string(append(out, '\''))
-}

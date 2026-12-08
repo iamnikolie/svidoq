@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -77,10 +78,11 @@ func TestIntegrationReadWorks(t *testing.T) {
 }
 
 // The whole point of the second layer: a write that skips the validator still
-// cannot reach the data. runReadOnly is called directly here precisely because
-// Query would have refused this statement at layer 1.
+// cannot reach the data. Layer 1 is switched off for this DB precisely
+// because it would have refused these statements first.
 func TestIntegrationEngineBlocksWritesThatSkipTheValidator(t *testing.T) {
 	db := testDB(t)
+	db.noValidate = true
 
 	for _, q := range []string{
 		"INSERT INTO invoices (client, total) VALUES ('smuggled', 1)",
@@ -101,10 +103,11 @@ func stillRunning(t *testing.T, db *DB, marker string) bool {
 	t.Helper()
 
 	q := "SELECT COUNT(*) AS n FROM information_schema.PROCESSLIST" +
-		" WHERE ID <> CONNECTION_ID() AND INFO LIKE " + quoteLiteral("%"+marker+"%")
+		" WHERE ID <> CONNECTION_ID() AND INFO LIKE ?"
 
 	for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
-		res, err := db.Query(context.Background(), q, datasource.QueryOpts{Limit: 1, Timeout: 5 * time.Second})
+		res, err := db.runReadOnly(context.Background(), q,
+			datasource.QueryOpts{Limit: 1, Timeout: 5 * time.Second}, "%"+marker+"%")
 		if err != nil {
 			t.Fatalf("processlist: %v", err)
 		}
@@ -199,5 +202,100 @@ func TestIntegrationTruncationIsReported(t *testing.T) {
 
 	if !res.Truncated || res.RowCount != 1 {
 		t.Fatalf("Truncated=%v RowCount=%d, want true/1", res.Truncated, res.RowCount)
+	}
+}
+
+// EXPLAIN ANALYZE executes the statement it explains. Over a write, layer 1
+// must refuse it before the server sees it — not leave it to layer 2.
+func TestIntegrationExplainAnalyzeOverAWriteIsRefusedByTheValidator(t *testing.T) {
+	db := testDB(t)
+	opts := datasource.QueryOpts{Limit: 10, Timeout: 5 * time.Second}
+
+	for _, q := range []string{
+		"EXPLAIN ANALYZE DELETE FROM invoices",
+		"EXPLAIN ANALYZE UPDATE invoices SET total = 0",
+	} {
+		if _, err := db.Query(context.Background(), q, opts); !errors.Is(err, ErrNotReadOnly) {
+			t.Errorf("Query(%q) = %v, want ErrNotReadOnly", q, err)
+		}
+	}
+
+	if _, err := db.Explain(context.Background(), "ANALYZE DELETE FROM invoices", opts); !errors.Is(err, ErrNotReadOnly) {
+		t.Errorf("Explain(ANALYZE DELETE) = %v, want ErrNotReadOnly", err)
+	}
+
+	// A plan over a read still reaches the server.
+	if _, err := db.Explain(context.Background(), "SELECT id FROM invoices", opts); err != nil {
+		t.Errorf("Explain(SELECT) = %v, want a plan", err)
+	}
+}
+
+// withGlobalSQLMode sets the server's global sql_mode for the length of a
+// test, so the connections a DB opens afterwards start in it. svidoq refuses
+// SET, so the test reaches the server on a plain connection of its own.
+func withGlobalSQLMode(t *testing.T, mode string) {
+	t.Helper()
+
+	raw, err := sql.Open("mysql", os.Getenv("SVIDOQ_TEST_DSN"))
+	if err != nil {
+		t.Fatalf("open raw: %v", err)
+	}
+
+	t.Cleanup(func() { _ = raw.Close() })
+
+	var prev string
+	if err := raw.QueryRow("SELECT @@GLOBAL.sql_mode").Scan(&prev); err != nil {
+		t.Fatalf("read sql_mode: %v", err)
+	}
+
+	if _, err := raw.Exec("SET GLOBAL sql_mode = ?", mode); err != nil {
+		t.Fatalf("set sql_mode: %v", err)
+	}
+
+	t.Cleanup(func() {
+		if _, err := raw.Exec("SET GLOBAL sql_mode = ?", prev); err != nil {
+			t.Errorf("restore sql_mode: %v", err)
+		}
+	})
+}
+
+// Under NO_BACKSLASH_ESCAPES a backslash does not escape a quote. A table
+// name spliced into the SQL with backslash escaping would end its literal
+// early and turn the rest into SQL; passed as a parameter it stays a name.
+func TestIntegrationCatalogLookupsSurviveNoBackslashEscapes(t *testing.T) {
+	if os.Getenv("SVIDOQ_TEST_DSN") == "" {
+		t.Skip("set SVIDOQ_TEST_DSN to run integration tests")
+	}
+
+	withGlobalSQLMode(t, "NO_BACKSLASH_ESCAPES")
+
+	db := testDB(t)
+	opts := datasource.QueryOpts{Limit: 10, Timeout: 5 * time.Second}
+	hostile := `x\' OR 1=1 -- `
+
+	res, err := db.Tables(context.Background(), hostile, opts)
+	if err != nil {
+		t.Fatalf("tables: %v", err)
+	}
+
+	if res.RowCount != 0 {
+		t.Errorf("tables %q matched %d tables, want none: the pattern escaped its literal", hostile, res.RowCount)
+	}
+
+	res, err = db.Describe(context.Background(), hostile, opts)
+	if err != nil {
+		t.Fatalf("describe: %v", err)
+	}
+
+	if res.RowCount != 0 {
+		t.Errorf("describe %q returned %d columns, want none", hostile, res.RowCount)
+	}
+
+	// The same text, read in the session's mode, hides a locking read that
+	// the default mode would see as a string. The validator must read it the
+	// way the server will.
+	q := `SELECT 'a\' FROM invoices FOR UPDATE #'`
+	if _, err := db.Query(context.Background(), q, opts); !errors.Is(err, ErrNotReadOnly) {
+		t.Errorf("Query(%q) under NO_BACKSLASH_ESCAPES = %v, want ErrNotReadOnly", q, err)
 	}
 }
