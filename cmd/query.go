@@ -34,6 +34,8 @@ var explainCmd = &cobra.Command{
 	Example: `  svidoq --config acme --env prod explain billing "SELECT * FROM invoices WHERE client_id = 7"`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runOn(cmd, args[0], func(ds datasource.Datasource, opts datasource.QueryOpts) (*datasource.Result, error) {
+			opts.PlanJSON = jsonOutput || formatFlag == "json"
+
 			return ds.Explain(cmd.Context(), args[1], opts)
 		})
 	},
@@ -56,7 +58,7 @@ func runOn(cmd *cobra.Command, schema string, op func(datasource.Datasource, dat
 		fmt.Fprintln(stderr, warn)
 	}
 
-	res, err := op(ds, datasource.QueryOpts{Limit: limit, Timeout: queryTimeout(target)})
+	res, err := op(ds, datasource.QueryOpts{Limit: limit, Timeout: queryTimeout(target), ByteaHex: byteaHex})
 	if err != nil {
 		return err
 	}

@@ -1,4 +1,4 @@
-.PHONY: build install uninstall test vet fmt clean integration integration-engine
+.PHONY: build install uninstall test vet fmt clean integration integration-engine integration-postgres
 
 BIN := svidoq
 PREFIX ?= $(HOME)/.local
@@ -40,6 +40,18 @@ integration-engine:
 	SVIDOQ_TEST_DSN='root:testpw@tcp(127.0.0.1:13399)/billing?parseTime=true' go test ./... -count=1 -run Integration -v
 	SVIDOQ_TEST_VIA_SSH=1 SVIDOQ_TEST_DSN='root:testpw@tcp(127.0.0.1:13399)/billing?parseTime=true' go test ./... -count=1 -run Integration -v
 	docker rm -f svidoq-test >/dev/null
+
+# Integration tests against a throwaway PostgreSQL 18, directly and over SSH.
+integration-postgres:
+	docker rm -f svidoq-test-pg >/dev/null 2>&1 || true
+	docker run -d --name svidoq-test-pg -e POSTGRES_PASSWORD=testpw -p 127.0.0.1:15433:5432 postgres:18 >/dev/null
+	@echo "waiting for postgres:18..."
+	@until docker exec svidoq-test-pg pg_isready -U postgres >/dev/null 2>&1; do sleep 1; done
+	@sleep 2
+	docker exec svidoq-test-pg psql -q -U postgres -c 'CREATE SEQUENCE svidoq_it_seq'
+	SVIDOQ_TEST_PG_DSN='postgres://postgres:testpw@127.0.0.1:15433/postgres' go test ./internal/driver/postgres -count=1 -run Integration -v
+	SVIDOQ_TEST_VIA_SSH=1 SVIDOQ_TEST_PG_DSN='postgres://postgres:testpw@127.0.0.1:15433/postgres' go test ./internal/driver/postgres -count=1 -run Integration -v
+	docker rm -f svidoq-test-pg >/dev/null
 
 vet:
 	go vet ./...

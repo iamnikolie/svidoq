@@ -21,6 +21,7 @@ var (
 	limitFlag   int
 	timeoutFlag time.Duration
 	quiet       bool
+	byteaHex    int
 
 	cfg *config.Config
 )
@@ -159,4 +160,5 @@ func init() {
 	pf.IntVar(&limitFlag, "limit", 0, "max rows to return (default: the environment's limit)")
 	pf.DurationVar(&timeoutFlag, "timeout", 0, "per-query timeout (default: the environment's timeout)")
 	pf.BoolVar(&quiet, "quiet", false, "do not print the resolved target to stderr")
+	pf.IntVar(&byteaHex, "bytea-hex", 0, "PostgreSQL: show the hex of a bytea value's first N bytes (default: length only)")
 }

@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,6 +44,11 @@ const (
 	ConnectTimeout    = 10 * time.Second
 	DefaultPort       = 3306
 	DefaultDriver     = "mysql"
+	// DefaultPostgresPort is the port of a postgres environment that names none.
+	DefaultPostgresPort = 5432
+	// DefaultSearchPath is the schema list a postgres database is read through
+	// when its schema entry names none.
+	DefaultSearchPath = "public"
 	DefaultSSHPort    = 22
 
 	// DefaultKnownHosts is where an ssh block's host key is looked up when it
@@ -67,6 +73,15 @@ type Schema struct {
 
 	// Database defaults to the schema's key in the map.
 	Database string `yaml:"database"`
+
+	// Driver overrides the environment's engine for this schema: during a
+	// migration one workspace holds the old MySQL database and the new
+	// PostgreSQL one side by side.
+	Driver string `yaml:"driver"`
+
+	// SearchPath is the PostgreSQL schema list names are resolved in, comma
+	// separated; default "public". Ignored by MySQL.
+	SearchPath string `yaml:"search_path"`
 
 	// Connection overrides, for a schema that does not live with the others.
 	Host            string `yaml:"host"`
@@ -158,6 +173,9 @@ type Target struct {
 	MaxLimit    int
 	Timeout     time.Duration
 	MaxTimeout  time.Duration
+
+	// SearchPath is the PostgreSQL schema list, empty for MySQL.
+	SearchPath string
 
 	// SSH is the hop the connection is forwarded through, nil for a direct
 	// connection. Defaults are filled in.
@@ -496,7 +514,7 @@ func (c *Config) target(e Environment, envName, schema string, s Schema) (*Targe
 		Env:         envName,
 		Schema:      schema,
 		Description: s.Description,
-		Driver:      firstNonEmpty(e.Driver, DefaultDriver),
+		Driver:      NormalizeDriver(firstNonEmpty(s.Driver, e.Driver, DefaultDriver)),
 		Limit:       firstPositive(e.Limit, DefaultLimit),
 		MaxLimit:    firstPositive(e.MaxLimit, DefaultMaxLimit),
 		Timeout:     e.Timeout,
@@ -528,9 +546,17 @@ func (c *Config) target(e Environment, envName, schema string, s Schema) (*Targe
 		t.SSH = hop
 	}
 
+	if t.Driver == DriverPostgres {
+		t.SearchPath = firstNonEmpty(s.SearchPath, DefaultSearchPath)
+	}
+
 	if s.URL != "" {
 		t.DSN = s.URL
 		t.Display = withHop(redactDSN(t.DSN), t.SSH)
+
+		if t.Driver == DriverPostgres {
+			t.Display = withHop(postgresDisplay(t.DSN), t.SSH)
+		}
 
 		return t, nil
 	}
@@ -551,8 +577,17 @@ func (c *Config) target(e Environment, envName, schema string, s Schema) (*Targe
 	}
 
 	database := firstNonEmpty(s.Database, schema)
-	port := firstPositive(s.Port, e.Port, DefaultPort)
 	params := firstNonEmpty(s.Params, e.Params)
+
+	if t.Driver == DriverPostgres {
+		port := firstPositive(s.Port, e.Port, DefaultPostgresPort)
+		t.DSN = postgresDSN(user, password, host, port, database, params)
+		t.Display = withHop(postgresDisplay(t.DSN), t.SSH)
+
+		return t, nil
+	}
+
+	port := firstPositive(s.Port, e.Port, DefaultPort)
 
 	t.DSN = mysqlDSN(user, password, host, port, database, params)
 	t.Display = withHop(mysqlDSN(user, "", host, port, database, params), t.SSH)
@@ -665,6 +700,8 @@ func mergeSchema(base, override Schema) Schema {
 	out.PasswordEnv = firstNonEmpty(override.PasswordEnv, base.PasswordEnv)
 	out.PasswordCommand = firstNonEmpty(override.PasswordCommand, base.PasswordCommand)
 	out.Params = firstNonEmpty(override.Params, base.Params)
+	out.Driver = firstNonEmpty(override.Driver, base.Driver)
+	out.SearchPath = firstNonEmpty(override.SearchPath, base.SearchPath)
 	out.URL = firstNonEmpty(override.URL, base.URL)
 	out.Port = firstPositive(override.Port, base.Port)
 
@@ -691,6 +728,57 @@ func mysqlDSN(user, password, host string, port int, database, params string) st
 	}
 
 	return b.String()
+}
+
+// DriverPostgres is the engine name a postgres target carries, whichever
+// spelling the profile used.
+const DriverPostgres = "postgres"
+
+// NormalizeDriver folds the accepted spellings of an engine into one name.
+func NormalizeDriver(name string) string {
+	switch strings.ToLower(name) {
+	case "postgres", "postgresql", "pg":
+		return DriverPostgres
+	default:
+		return name
+	}
+}
+
+// postgresDSN builds a postgres:// URL. The user and password are escaped by
+// net/url, so a generated password with "@" or "/" in it stays a password.
+// An empty database is the server itself; the driver then connects to the
+// "postgres" maintenance database, the one every server has.
+func postgresDSN(user, password, host string, port int, database, params string) string {
+	u := url.URL{
+		Scheme:   "postgres",
+		Host:     net.JoinHostPort(host, strconv.Itoa(port)),
+		Path:     "/" + database,
+		RawQuery: strings.TrimPrefix(params, "&"),
+	}
+
+	if password != "" {
+		u.User = url.UserPassword(user, password)
+	} else {
+		u.User = url.User(user)
+	}
+
+	return u.String()
+}
+
+// postgresDisplay is the target line for a postgres URL: the engine, then
+// user@host:port/database, with no password and no parameters.
+func postgresDisplay(dsn string) string {
+	u, err := url.Parse(dsn)
+	if err != nil || u.Host == "" {
+		return "postgres (unparsable url)"
+	}
+
+	user := ""
+	if u.User != nil {
+		user = u.User.Username() + "@"
+	}
+
+	return "postgres " + user + u.Host + u.Path
 }
 
 // redactDSN masks the password in a user:pass@... DSN for display.

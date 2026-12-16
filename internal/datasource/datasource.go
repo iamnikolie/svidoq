@@ -18,6 +18,14 @@ var ErrUnknownSchema = errors.New("unknown schema")
 type QueryOpts struct {
 	Limit   int
 	Timeout time.Duration
+
+	// ByteaHex, when positive, adds the hex of a binary value's first
+	// ByteaHex bytes to its placeholder. Drivers that never print a binary
+	// placeholder ignore it.
+	ByteaHex int
+	// PlanJSON asks Explain for the plan as JSON, where the engine can give
+	// one. A driver that cannot ignores it.
+	PlanJSON bool
 }
 
 // Result is a driver-agnostic query result.
@@ -29,6 +37,30 @@ type Result struct {
 	RowCount  int              `json:"row_count"`
 	Truncated bool             `json:"truncated"`
 	ElapsedMS int64            `json:"elapsed_ms"`
+
+	// Sections are further tables that belong to the same answer — the
+	// constraints and indexes under a table's columns. Empty for most results.
+	Sections []Section `json:"sections,omitempty"`
+}
+
+// Section is one titled table inside a result.
+type Section struct {
+	Title   string           `json:"title"`
+	Columns []string         `json:"columns"`
+	Rows    []map[string]any `json:"rows"`
+}
+
+// DatabaseLister is implemented by a driver that lists the server's databases
+// itself; the CLI falls back to SHOW DATABASES for one that does not.
+type DatabaseLister interface {
+	Databases(ctx context.Context, opts QueryOpts) ([]string, error)
+}
+
+// Identifier is implemented by a driver that reports who it is connected as
+// in its own words; the CLI falls back to a MySQL identity query for one that
+// does not.
+type Identifier interface {
+	Identity(ctx context.Context, opts QueryOpts) (string, error)
 }
 
 // Datasource is a read-only queryable database.

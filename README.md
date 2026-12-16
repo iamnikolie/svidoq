@@ -304,18 +304,33 @@ Run `svidoq skill` for the full agent reference.
 | `--limit N` | Row cap for this query, clamped at the environment's `max_limit` |
 | `--timeout 10s` | Per-query deadline, enforced on the server (see above), clamped at the environment's `max_timeout` |
 | `--quiet` | Suppress the target line and row count on stderr |
+| `--bytea-hex N` | PostgreSQL: show the first N bytes of a `bytea` value as hex (default: its length only) |
 
 ## Supported databases
 
-MySQL and MariaDB. The driver sits behind an interface (`internal/datasource`),
-so another engine is a new package rather than a rewrite — but only what is
-actually tested is claimed here.
+MySQL, MariaDB and PostgreSQL (tested on 18). An environment, or a schema
+inside it, names its engine with `driver: postgres`; the default stays MySQL,
+and one profile may hold both — useful while a database moves from one to the
+other.
+
+On PostgreSQL the same two layers hold. Layer 1 is libpg_query — the server's
+own grammar, compiled to WebAssembly so the binary stays pure Go — with every
+node of the tree visited and a deny-list of functions with side effects
+(`pg_read_file`, `dblink`, `pg_sleep`, advisory locks, `nextval`,
+`query_to_xml`, …). Layer 2 is `BEGIN TRANSACTION READ ONLY`, with
+`statement_timeout` and `lock_timeout` set per transaction and a cancel request
+when the client deadline comes first. `svidoq skill` has the full lists.
+
+The driver sits behind an interface (`internal/datasource`), so another engine
+is a new package rather than a rewrite — but only what is actually tested is
+claimed here.
 
 ## Development
 
 ```bash
 make test          # go test ./... — hermetic, no network, no database
 make integration   # spins up MySQL 8.4 and MariaDB 10.6 in Docker, runs the live suite on each, directly and over SSH
+make integration-postgres  # the same for PostgreSQL 18
 make vet
 make fmt
 make build
