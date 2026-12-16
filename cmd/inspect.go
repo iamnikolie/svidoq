@@ -179,6 +179,10 @@ func discover(cmd *cobra.Command) ([]string, error) {
 	}
 	defer ds.Close()
 
+	if l, ok := ds.(datasource.DatabaseLister); ok {
+		return l.Databases(cmd.Context(), datasource.QueryOpts{Limit: discoverLimit, Timeout: queryTimeout(target)})
+	}
+
 	res, err := ds.Query(cmd.Context(), "SHOW DATABASES",
 		datasource.QueryOpts{Limit: discoverLimit, Timeout: queryTimeout(target)})
 	if err != nil {
@@ -210,6 +214,15 @@ func probe(cmd *cobra.Command, schema string) (status, detail string) {
 		return "config", firstLine(err.Error())
 	}
 	defer ds.Close()
+
+	if id, ok := ds.(datasource.Identifier); ok {
+		detail, err := id.Identity(cmd.Context(), datasource.QueryOpts{Limit: 1, Timeout: queryTimeout(target)})
+		if err != nil {
+			return "unreachable", firstLine(err.Error())
+		}
+
+		return "ok", detail
+	}
 
 	res, err := ds.Query(cmd.Context(), "SELECT CURRENT_USER() AS user, DATABASE() AS db, VERSION() AS version",
 		datasource.QueryOpts{Limit: 1, Timeout: queryTimeout(target)})

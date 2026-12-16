@@ -15,7 +15,9 @@ svidoq --config <profile> [--env <env>] <command> <schema> [args] [flags]
   sets it.
 - **env** — an environment inside the profile (a server: `prod`, `staging`).
   Defaults to the profile's `default_env`.
-- **schema** — a database on that server.
+- **schema** — a database on that server. On PostgreSQL too: a schema is a
+  database; PostgreSQL's own schemas inside it are reached through
+  `search_path` or by qualified names (see "PostgreSQL" below).
 
 The resolved target is printed to stderr before every query
 (`→ acme/prod/billing  readonly@tcp(...)/billing`), so there is never doubt
@@ -29,8 +31,8 @@ about where a result came from. `--quiet` suppresses it.
 | `envs` | list environments in the profile |
 | `schemas` | list schemas reachable in the environment (with `discover`, every database the server shows) |
 | `check` | connect to every schema and report what answers |
-| `tables <schema> [--filter LIKE]` | list tables |
-| `describe <schema> <table>` | column name, type, nullability, key, default |
+| `tables <schema> [--filter LIKE]` | list tables (PostgreSQL: also views and materialized views; `estimated_rows` is the planner's estimate — `count(*)` for an exact number) |
+| `describe <schema> <table>` | column name, type, nullability, key, default (PostgreSQL: then constraints and indexes) |
 | `query <schema> <sql>` | run one read-only statement |
 | `explain <schema> <sql>` | query plan for one read-only statement |
 | `config init` | write a starter profile |
@@ -46,10 +48,13 @@ about where a result came from. `--quiet` suppresses it.
 | `--env <name>` | environment within the profile |
 | `--json` / `--format table\|json\|csv\|tsv` | output format; default `table` |
 | `--limit N` | row cap for this query; clamped at the environment's `max_limit` |
-| `--timeout 10s` | per-query deadline; enforced on the server (`max_statement_time` / `MAX_EXECUTION_TIME`, else `KILL QUERY`); clamped at the environment's `max_timeout` (default 5m) |
+| `--timeout 10s` | per-query deadline; enforced on the server (`max_statement_time` / `MAX_EXECUTION_TIME`, else `KILL QUERY`; PostgreSQL: `statement_timeout`, else a cancel request); clamped at the environment's `max_timeout` (default 5m) |
+| `--bytea-hex N` | PostgreSQL: add the hex of a `bytea` value's first N bytes to its `<bytea … bytes>` placeholder |
 | `--quiet` | no target line, no row count on stderr |
 
 ## What is accepted
+
+This section is MySQL/MariaDB. PostgreSQL has its own lists below.
 
 A **single** statement, one of: `SELECT`, `UNION`/`INTERSECT`/`EXCEPT`, read
 `WITH`, `SHOW`, `DESCRIBE`, `EXPLAIN`.
@@ -134,6 +139,86 @@ svidoq --config acme check
 | `ssh tunnel: key ... is accessible by others` | the key file's mode lets others read it; `chmod 600` it — svidoq will not use it as is |
 | `ssh tunnel: open <addr> via ... refused the forward` | the SSH account may not open that address (sshd `PermitOpen`); check the environment's `host`/`port` |
 
+## PostgreSQL
+
+**Which engine is it.** The target line names it:
+`→ erpbase/dev/office  postgres office_ro@10.0.0.5:5432/office`; a MySQL target
+shows `user@tcp(host:port)/db`. `check` prints, for PostgreSQL,
+`<login> @ <database> (PostgreSQL 18.1), read-only login`.
+
+**Writing SQL for it** — what differs from MySQL:
+
+- identifiers in double quotes (`"MixedCase"`, `"order"`), never backticks;
+  unquoted names fold to lower case
+- strings in single quotes only (`'it''s'`); `"text"` is a column, not a string
+- `LIMIT n OFFSET m` (no `LIMIT m, n`); `ILIKE` for case-insensitive match
+- JSON: `doc->'a'` (json), `doc->>'a'` (text), `doc #>> '{a,b}'`, `doc @> '{"k":1}'`, `doc ? 'k'`
+- `now()`, `current_date`, `interval '1 day'`, casts with `::` (`'7'::int`)
+- `count(*)` is `bigint`; `string_agg(x, ',')` not `GROUP_CONCAT`; `coalesce` not `IFNULL`
+- a name in another PostgreSQL schema is qualified: `audit.events`; `tables`
+  prints names outside `public` that way, and `describe` takes them as is
+
+**Accepted:** one `SELECT`, `VALUES`, `TABLE t`, set operations
+(`UNION`/`INTERSECT`/`EXCEPT`), read `WITH` (also `RECURSIVE`), `SHOW`, and
+`EXPLAIN` of a read without `ANALYZE`. Parsed by libpg_query, PostgreSQL's own
+grammar: dollar quoting (`$$…$$`), `E'…'` strings, nested comments and `?` as a
+JSON operator are read as the server reads them.
+
+**Refused**, with the reason named, at any depth (subquery, CTE, set-operation
+branch, function argument, the statement under `EXPLAIN`):
+
+| Refused | Why |
+|---|---|
+| `INSERT`/`UPDATE`/`DELETE`/`MERGE`, also inside `WITH` | a write |
+| DDL, `GRANT`/`REVOKE`, `TRUNCATE`, `COMMENT`, `REINDEX`, `VACUUM`, `ANALYZE`, `CLUSTER`, `REFRESH MATERIALIZED VIEW` | a write or heavy maintenance |
+| `SELECT … INTO`, `CREATE TABLE AS` | creates a table |
+| `COPY` in every form | server file system, a program on the server |
+| `DO`, `CALL`, `PREPARE`/`EXECUTE`/`DEALLOCATE`, `DECLARE`/`FETCH`/`MOVE` | arbitrary code, hidden statements |
+| `SET`, `RESET`, `SET ROLE`, `DISCARD`, `LOCK`, `LISTEN`/`NOTIFY`/`UNLISTEN`, `LOAD`, `CHECKPOINT` | session or server state |
+| `BEGIN`, `COMMIT`, `ROLLBACK`, `SAVEPOINT`, … | would leave the read-only transaction |
+| `FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE`, `FOR KEY SHARE` | change nothing but stall writers |
+| `EXPLAIN ANALYZE`, `EXPLAIN (ANALYZE …)`, `EXPLAIN` of a non-read | executes its statement |
+| the functions below, schema-qualified or not | file system, locks, other servers, side effects, SQL hidden in a string |
+
+Refused functions (`*` is any run of characters; `lo_get` stays allowed):
+`connectby`, `crosstab*`, `cursor_to_xml*`, `database_to_xml*`, `dblink*`, `lo_*`, `lo_export`, `lo_import`, `loread`, `lowrite`, `nextval`, `pg_advisory_lock*`, `pg_advisory_xact_lock*`, `pg_backup_*`, `pg_cancel_backend`, `pg_copy_*`, `pg_create_*`, `pg_drop_*`, `pg_file_*`, `pg_import_system_collations`, `pg_log_backend_memory_contexts`, `pg_logical_emit_message`, `pg_logical_slot_*`, `pg_ls_*dir`, `pg_ls_dir`, `pg_notify`, `pg_promote`, `pg_read_binary_file`, `pg_read_file`, `pg_reload_conf`, `pg_replication_*`, `pg_rotate_logfile`, `pg_sleep*`, `pg_stat_file`, `pg_stat_reset*`, `pg_switch_wal`, `pg_terminate_backend`, `pg_try_advisory*`, `pg_wal_replay_*`, `query_to_xml*`, `schema_to_xml*`, `set_config`, `setval`, `table_to_xml*`, `ts_rewrite`, `ts_stat`.
+
+That list is a deny-list on top of the read-only transaction. A function with a
+side effect that is missing from it is a bug in svidoq: report it.
+
+Everything runs inside `BEGIN TRANSACTION READ ONLY` and is rolled back; the
+server refuses a table write on its own. svidoq sets, per transaction only
+(`SET LOCAL`, so a PgBouncer in transaction mode works): `statement_timeout`
+and `lock_timeout` from `--timeout`, `idle_in_transaction_session_timeout`,
+`search_path`, `TimeZone = UTC`, `DateStyle = ISO`. Sessions start with
+`application_name=svidoq` and `default_transaction_read_only=on` (dropped
+automatically when a pooler refuses it). A login with `rolsuper`,
+`rolcreatedb`, `rolcreaterole`, `rolreplication` or `rolbypassrls` gets
+`warning: <user> is not a read-only login` on stderr.
+
+**Values**, the same in every format: `json`/`jsonb` as JSON (nested in
+`--json`); arrays as JSON arrays; `bytea` never dumped — `<bytea N bytes>` in
+tables, `{"bytes": N}` in JSON (`--bytea-hex K` adds the first K bytes);
+`timestamptz` as RFC 3339 UTC; `numeric` exact, as text; `uuid`, `inet`,
+`interval`, `date` as PostgreSQL prints them; `vector` and `tsvector` cut to a
+prefix with their length (`<vector 1536 dims: […]…>`); NULL is `NULL`/`null`.
+`explain --json` runs `EXPLAIN (FORMAT JSON)` and nests the plan.
+
+**Failure messages:**
+
+| Message | Meaning |
+|---|---|
+| `statement is not read-only: …` | layer 1 refused it; the reason names the statement kind or function |
+| `write blocked by the read-only transaction` | layer 1 let a write through and the server caught it (SQLSTATE 25006) — report it as a bug |
+| `permission denied for table … — the login lacks a grant` | ask for the grant; do not look for another login |
+| `relation "…" does not exist — check the name, its schema and search_path` | qualify it (`audit.events`), quote a mixed-case name, or set `search_path` on the schema in the profile |
+| `query timed out after Ns: stopped by the server (canceling statement due to statement timeout)` | narrow the query or add an index; do not just raise the timeout |
+| `… stopped by the server while waiting for a lock` | a writer holds a lock the read needs; retry later |
+| `query timed out after Ns: client deadline, cancel request sent` | the server was asked to stop it over the protocol; nothing is left running |
+| `… standard_conforming_strings = off` | the server would lex strings differently from the parser; svidoq refuses to run on such a session |
+| `params: "…" is not accepted for postgres` | `params` takes connection settings only (`sslmode`, `sslrootcert`, `connect_timeout`, …), never session settings |
+| `warning: …: sslmode=disable, queries and results cross the network in plain text` | drop `sslmode=disable`, or reach the server through `ssh:` |
+
 ## Configuration
 
 `~/.svidoq/<profile>/config.yaml` (override the base with `SVIDOQ_HOME`), mode
@@ -157,6 +242,25 @@ schemas:
     description: "invoices, payments"
   analytics:
     host: analytics-db.internal    # overrides only what differs
+```
+
+A PostgreSQL environment (or one schema in a MySQL one) says `driver: postgres`;
+the default port is then 5432 and `params` is a URL query (`sslmode=require`):
+
+```yaml
+environments:
+  dev:
+    driver: postgres
+    host: 10.0.0.5
+    user: office_ro
+    password_command: "op read op://work/office-ro/password"
+    params: "sslmode=require"
+  dev-mysql:                  # the old database, side by side during a migration
+    host: 10.0.0.6
+    user: readonly
+schemas:
+  office:
+    search_path: public, audit   # optional, default public
 ```
 
 A direct connection to a remote host uses TLS when the server offers it

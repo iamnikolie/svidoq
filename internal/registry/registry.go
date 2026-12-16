@@ -9,6 +9,7 @@ import (
 	"github.com/iamnikolie/svidoq/internal/config"
 	"github.com/iamnikolie/svidoq/internal/datasource"
 	mysqldrv "github.com/iamnikolie/svidoq/internal/driver/mysql"
+	pgdrv "github.com/iamnikolie/svidoq/internal/driver/postgres"
 	"github.com/iamnikolie/svidoq/internal/tunnel"
 )
 
@@ -48,7 +49,19 @@ func dial(target *config.Target) (datasource.Datasource, *config.Target, error) 
 		}
 
 		return ds, target, nil
+	case config.DriverPostgres:
+		var via pgdrv.Transport
+		if target.SSH != nil {
+			via = tunnel.New(*target.SSH, config.ConnectTimeout)
+		}
+
+		ds, err := pgdrv.Open(target.Schema, target.DSN, target.SearchPath, config.ConnectTimeout, via)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		return ds, target, nil
 	default:
-		return nil, nil, fmt.Errorf("unsupported driver %q (supported: mysql, mariadb)", target.Driver)
+		return nil, nil, fmt.Errorf("unsupported driver %q (supported: mysql, mariadb, postgres)", target.Driver)
 	}
 }

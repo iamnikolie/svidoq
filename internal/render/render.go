@@ -23,6 +23,10 @@ func Cell(v any) string {
 		return string(t)
 	case string:
 		return t
+	case fmt.Stringer:
+		// A driver's own value type (a PostgreSQL array, JSON, bytea
+		// placeholder) says how it reads as text.
+		return t.String()
 	default:
 		return fmt.Sprint(t)
 	}
