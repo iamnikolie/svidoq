@@ -168,6 +168,7 @@ tests connections.
 | `statement is not read-only: ...` | layer 1 refused it; the reason names the statement kind |
 | `write blocked by the read-only transaction` | layer 1 let something through and the server caught it — report it as a bug |
 | `no such database on the server` / `missing` in `check` | the server answered; the profile entry is stale or the database was dropped |
+| `max_user_connections` / `too many connections` | the login's connection limit stayed full for 3 s of retries: other svidoq runs are using it; try again |
 | `no checks configured` | no `checks.yaml` in the profile directory — see "Saved checks" |
 | `the search is incomplete` | `find` could not read some schemas; they are named above it |
 | `unknown schema ... (configured: ...)` | typo, or the schema is only defined in another environment |

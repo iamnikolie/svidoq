@@ -36,6 +36,7 @@ const (
 	stateInsufficientPriv  = "42501"
 	stateUndefinedTable    = "42P01"
 	stateUndefinedFunction = "42883"
+	stateTooManyConns      = "53300"
 	stateInvalidCatalog    = "3D000" // the server has no such database
 )
 
@@ -379,7 +380,13 @@ func (d *DB) connect(ctx context.Context) (*pgconn.PgConn, error) {
 		conf = withoutReadOnlyParam(conf)
 	}
 
-	conn, err := pgconn.ConnectConfig(ctx, conf)
+	var conn *pgconn.PgConn
+
+	err := datasource.RetryBusy(ctx, atConnectionLimit, func() (err error) {
+		conn, err = pgconn.ConnectConfig(ctx, conf)
+
+		return err
+	})
 	if err != nil && !d.noReadOnlyParam && strings.Contains(err.Error(), "unsupported startup parameter") {
 		d.noReadOnlyParam = true
 
@@ -391,6 +398,14 @@ func (d *DB) connect(ctx context.Context) (*pgconn.PgConn, error) {
 	}
 
 	return conn, nil
+}
+
+// atConnectionLimit reports a refusal that passes by itself: the role's, the
+// database's or the server's connection limit is taken up at this moment.
+func atConnectionLimit(err error) bool {
+	var pe *pgconn.PgError
+
+	return errors.As(err, &pe) && pe.Code == stateTooManyConns
 }
 
 // connectError tells a server that has no such database from one that could
