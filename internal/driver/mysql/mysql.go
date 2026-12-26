@@ -307,7 +307,7 @@ func (d *DB) runReadOnly(ctx context.Context, query string, opts datasource.Quer
 
 	conn, err := d.db.Conn(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrConnectionFailed, err)
+		return nil, connectError(err)
 	}
 	defer conn.Close()
 
@@ -392,7 +392,7 @@ func probeSession(ctx context.Context, conn *sql.Conn) (session, error) {
 		" @@SESSION.character_set_client, @@SESSION.character_set_connection").
 		Scan(&s.id, &s.version, &s.sqlMode, &s.charsetClient, &s.charsetConnection)
 	if err != nil {
-		return session{}, fmt.Errorf("%w: %v", ErrConnectionFailed, err)
+		return session{}, connectError(err)
 	}
 
 	return s, nil
@@ -452,6 +452,17 @@ func (d *DB) queryError(ctx context.Context, err error, connID uint64, timeout t
 	}
 
 	return fmt.Errorf("%w (%s)", ctx.Err(), cause)
+}
+
+// connectError tells a server that has no such database (1049) from one that
+// could not be reached or refused the login.
+func connectError(err error) error {
+	var me *mysqldriver.MySQLError
+	if errors.As(err, &me) && me.Number == 1049 {
+		return fmt.Errorf("%w: %v", datasource.ErrNoDatabase, err)
+	}
+
+	return fmt.Errorf("%w: %v", ErrConnectionFailed, err)
 }
 
 // mapExecError translates MySQL 1792 into ErrWriteBlocked so the CLI can say

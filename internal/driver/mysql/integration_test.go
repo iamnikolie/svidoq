@@ -26,13 +26,18 @@ import (
 // With SVIDOQ_TEST_VIA_SSH=1 every connection — the queries, the PROCESSLIST
 // probes and KILL QUERY — goes through an in-process SSH server that permits
 // only the DSN's address, the way a forward-only account would.
-func testDB(t *testing.T) *DB {
+func testDB(t *testing.T) *DB { return testDBNamed(t, "billing") }
+
+// testDBNamed is testDB on another database of the same server.
+func testDBNamed(t *testing.T, database string) *DB {
 	t.Helper()
 
 	dsn := os.Getenv("SVIDOQ_TEST_DSN")
 	if dsn == "" {
 		t.Skip("set SVIDOQ_TEST_DSN to run integration tests")
 	}
+
+	dsn = strings.Replace(dsn, "/billing", "/"+database, 1)
 
 	var via Transport
 

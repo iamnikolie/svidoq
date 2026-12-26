@@ -30,7 +30,11 @@ about where a result came from. `--quiet` suppresses it.
 | `profiles` | list configured profiles (no profile needed) |
 | `envs` | list environments in the profile |
 | `schemas` | list schemas reachable in the environment (with `discover`, every database the server shows) |
-| `check` | connect to every schema and report what answers |
+| `check` | connect to every schema and report what answers: `ok`, `missing` (the server has no such database), `unreachable`, `config` |
+| `schema <schema> [--filter NAME]` | the whole database on one page: every table with columns, types, primary and foreign keys |
+| `find <name>` | tables and columns by name, across every schema of the environment |
+| `diff <[env/]schema> <[env/]schema> [--counts]` | what differs between two databases: tables, columns, types, nullability, row counts |
+| `checks [name...] [--list]` | run the profile's saved data checks, print only violations |
 | `tables <schema> [--filter LIKE]` | list tables (PostgreSQL: also views and materialized views; `estimated_rows` is the planner's estimate — `count(*)` for an exact number) |
 | `describe <schema> <table>` | column name, type, nullability, key, default (PostgreSQL: then constraints and indexes) |
 | `query <schema> <sql>` | run one read-only statement |
@@ -90,8 +94,10 @@ functions are not table writes: only the parse stops them.
 ## Recipes
 
 ```bash
-# orient in an unfamiliar database
+# orient in an unfamiliar database: one call instead of a describe per table
 svidoq --config acme schemas
+svidoq --config acme schema billing
+svidoq --config acme find client_id            # which databases have such a column
 svidoq --config acme tables billing --filter "invoice%"
 svidoq --config acme describe billing invoices
 
@@ -109,12 +115,61 @@ svidoq --config acme explain billing "SELECT * FROM invoices WHERE client_id = 7
 svidoq --config acme check
 ```
 
+## Exploring
+
+`schema` prints one line per table — read it before writing SQL:
+
+```
+invoices: id* bigint, client_id bigint -> clients.id, paid_at timestamptz?
+```
+
+`*` primary key, `?` may be NULL, `->` foreign key; a view is marked `(view)`.
+Defaults, checks and indexes are in `describe`. `--json` gives the same as an
+object, `--format csv` one row per column.
+
+`find` searches names, never data: a plain word matches anywhere in a table or
+column name, in any case; with `%` the pattern must match the whole name
+(`"%_id"`); `_` is literal. A schema it could not search is named on stderr and
+the exit code is 1 — then "no match" is not an answer. A configured database
+that does not exist is noted only.
+
+`diff` compares two databases of one profile, each side `schema` or
+`env/schema`. Between MySQL and PostgreSQL, types are compared by what they
+hold (`varchar`/`text`, `datetime`/`timestamptz`, `tinyint`/`boolean`,
+`json`/`jsonb` match); on one engine the spelling must match. Keys, indexes and
+defaults are not compared. `--counts` runs `count(*)` on every shared table —
+full scans, so think before using it on production. Differences exit 0; a table
+that could not be counted exits 1.
+
+## Saved checks
+
+`checks.yaml` next to the profile's `config.yaml` holds queries for what should
+not be there. Every returned row is a violation:
+
+```yaml
+checks:
+  - name: paid-without-date
+    description: "a paid invoice has a payment date"   # optional
+    schema: billing
+    sql: SELECT id FROM invoices WHERE status = 'paid' AND paid_at IS NULL
+```
+
+`checks` runs them all (or the named ones) in `--env` or the default
+environment, through the same validator, read-only transaction and caps as
+`query`. Clean checks print nothing. A violated one prints its row count and
+first 5 rows; `DID NOT RUN` means unknown, not clean. Exit code 0 only when all
+ran and all are clean, so it fits cron. Not to be confused with `check`, which
+tests connections.
+
 ## Failure modes worth recognising
 
 | Message | Meaning |
 |---|---|
 | `statement is not read-only: ...` | layer 1 refused it; the reason names the statement kind |
 | `write blocked by the read-only transaction` | layer 1 let something through and the server caught it — report it as a bug |
+| `no such database on the server` / `missing` in `check` | the server answered; the profile entry is stale or the database was dropped |
+| `no checks configured` | no `checks.yaml` in the profile directory — see "Saved checks" |
+| `the search is incomplete` | `find` could not read some schemas; they are named above it |
 | `unknown schema ... (configured: ...)` | typo, or the schema is only defined in another environment |
 | `unknown schema ... not a plain database name` | discovery only dials `A-Z a-z 0-9 _ $ -` names |
 | `discovery failed: ...` / `(discover)  unreachable` | `SHOW DATABASES` did not answer; configured schemas are still listed |
