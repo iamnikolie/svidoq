@@ -266,6 +266,11 @@ svidoq --config acme envs                            # what environments
 svidoq --config acme schemas                         # what databases, and where they point
 svidoq --config acme check                           # what actually answers
 
+svidoq --config acme schema billing                  # the whole structure, one line per table
+svidoq --config acme find client_id                  # which databases have such a table or column
+svidoq --config acme diff staging/billing billing    # what differs; --counts adds row counts
+svidoq --config acme checks                          # run the saved data checks
+
 svidoq --config acme tables billing --filter "invoice%"
 svidoq --config acme describe billing invoices
 svidoq --config acme query billing "SELECT COUNT(*) FROM invoices"
@@ -290,6 +295,24 @@ id  client  total
 `--json` puts nothing but JSON on stdout — warnings, row counts and truncation
 notices always go to stderr, so a pipe into `jq` is never corrupted by a
 message.
+
+### Saved checks
+
+A question worth asking twice can be kept in `checks.yaml`, next to the
+profile's `config.yaml`. The query selects what should not be there, so any row
+is a violation:
+
+```yaml
+checks:
+  - name: paid-without-date
+    description: "a paid invoice has a payment date"
+    schema: billing
+    sql: SELECT id FROM invoices WHERE status = 'paid' AND paid_at IS NULL
+```
+
+`svidoq --config acme checks` prints only the violated ones, and exits 0 only
+when every check ran and came back empty. They take the same path as `query`:
+parser, read-only transaction, row cap, timeout.
 
 Run `svidoq skill` for the full agent reference.
 

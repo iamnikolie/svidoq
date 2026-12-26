@@ -1,8 +1,10 @@
 package cmd
 
 import (
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/iamnikolie/svidoq/internal/config"
 	"github.com/iamnikolie/svidoq/internal/datasource"
@@ -105,7 +107,14 @@ var checkCmd = &cobra.Command{
 	Long: `Connect to every schema in the environment and report what answers.
 
 Use it after editing a config, or as the first thing in triage: it separates
-"the query is wrong" from "this database is unreachable from here".`,
+"the query is wrong" from "this database is unreachable from here".
+
+  ok           connected; the detail says as whom
+  missing      the server answered and has no such database: a stale entry
+  unreachable  no connection, or the login was refused
+  config       the profile entry itself does not resolve
+
+'checks', with an s, runs the saved data checks instead.`,
 	Args: cobra.NoArgs,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		names, discoverErr, err := schemaNames(cmd)
@@ -114,21 +123,26 @@ Use it after editing a config, or as the first thing in triage: it separates
 		}
 
 		rows := make([]map[string]any, 0, len(names)+1)
-		failed := 0
+		start := time.Now()
+		tally := map[string]int{}
 
 		if discoverErr != nil {
-			failed++
+			tally["unreachable"]++
 
 			rows = append(rows, map[string]any{"schema": "(discover)", "status": "unreachable", "detail": firstLine(discoverErr.Error())})
 		}
 
-		for _, n := range names {
-			status, detail := probe(cmd, n)
-			if status != "ok" {
-				failed++
-			}
+		probed := make([]map[string]any, len(names))
 
-			rows = append(rows, map[string]any{"schema": n, "status": status, "detail": detail})
+		parallel(len(names), func(i int) {
+			status, detail := probe(cmd, names[i])
+			probed[i] = map[string]any{"schema": names[i], "status": status, "detail": detail}
+		})
+
+		for _, row := range probed {
+			tally[row["status"].(string)]++
+
+			rows = append(rows, row)
 		}
 
 		if err := emit(&datasource.Result{
@@ -136,16 +150,41 @@ Use it after editing a config, or as the first thing in triage: it separates
 			Columns:  []string{"schema", "status", "detail"},
 			Rows:     rows,
 			RowCount: len(rows),
+
+			ElapsedMS: time.Since(start).Milliseconds(),
 		}); err != nil {
 			return err
 		}
 
-		if failed > 0 {
-			return fmt.Errorf("%d of %d schemas unreachable", failed, len(rows))
-		}
-
-		return nil
+		return checkVerdict(tally, len(rows))
 	},
+}
+
+// checkVerdict sums up check by what is wrong, since each kind has a
+// different fix: the network, the profile, or a line to delete from it.
+func checkVerdict(tally map[string]int, total int) error {
+	var parts []string
+
+	for _, status := range []string{"unreachable", "config", "missing"} {
+		if n := tally[status]; n > 0 {
+			parts = append(parts, fmt.Sprintf("%d %s", n, status))
+		}
+	}
+
+	if len(parts) == 0 {
+		return nil
+	}
+
+	return fmt.Errorf("not every schema answered (%d checked): %s", total, strings.Join(parts, ", "))
+}
+
+// probeFailure names the status of a failed probe.
+func probeFailure(err error) (status, detail string) {
+	if errors.Is(err, datasource.ErrNoDatabase) {
+		return "missing", datasource.ErrNoDatabase.Error() + " — remove the entry from the profile, or create the database"
+	}
+
+	return "unreachable", firstLine(err.Error())
 }
 
 // discoverLimit caps SHOW DATABASES. A server with more databases than this is
@@ -209,7 +248,7 @@ func discover(cmd *cobra.Command) ([]string, error) {
 // a status word and a one-line detail rather than an error, so one dead schema
 // does not hide the state of the others.
 func probe(cmd *cobra.Command, schema string) (status, detail string) {
-	ds, target, err := registry.Open(cfg, envFlag, schema)
+	ds, target, err := openSchema(cfg, envFlag, schema)
 	if err != nil {
 		return "config", firstLine(err.Error())
 	}
@@ -218,7 +257,7 @@ func probe(cmd *cobra.Command, schema string) (status, detail string) {
 	if id, ok := ds.(datasource.Identifier); ok {
 		detail, err := id.Identity(cmd.Context(), datasource.QueryOpts{Limit: 1, Timeout: queryTimeout(target)})
 		if err != nil {
-			return "unreachable", firstLine(err.Error())
+			return probeFailure(err)
 		}
 
 		return "ok", detail
@@ -227,7 +266,7 @@ func probe(cmd *cobra.Command, schema string) (status, detail string) {
 	res, err := ds.Query(cmd.Context(), "SELECT CURRENT_USER() AS user, DATABASE() AS db, VERSION() AS version",
 		datasource.QueryOpts{Limit: 1, Timeout: queryTimeout(target)})
 	if err != nil {
-		return "unreachable", firstLine(err.Error())
+		return probeFailure(err)
 	}
 
 	if len(res.Rows) == 0 {

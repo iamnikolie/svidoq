@@ -36,6 +36,7 @@ const (
 	stateInsufficientPriv  = "42501"
 	stateUndefinedTable    = "42P01"
 	stateUndefinedFunction = "42883"
+	stateInvalidCatalog    = "3D000" // the server has no such database
 )
 
 // warnf writes a warning to stderr. The driver has no other channel to the
@@ -386,10 +387,21 @@ func (d *DB) connect(ctx context.Context) (*pgconn.PgConn, error) {
 	}
 
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrConnectionFailed, redactErr(err))
+		return nil, connectError(err)
 	}
 
 	return conn, nil
+}
+
+// connectError tells a server that has no such database from one that could
+// not be reached or refused the login.
+func connectError(err error) error {
+	var pe *pgconn.PgError
+	if errors.As(err, &pe) && pe.Code == stateInvalidCatalog {
+		return fmt.Errorf("%w: %s", datasource.ErrNoDatabase, pe.Message)
+	}
+
+	return fmt.Errorf("%w: %v", ErrConnectionFailed, redactErr(err))
 }
 
 func withoutReadOnlyParam(conf *pgconn.Config) *pgconn.Config {

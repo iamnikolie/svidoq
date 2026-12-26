@@ -21,13 +21,18 @@ import (
 //
 // With SVIDOQ_TEST_VIA_SSH=1 every connection — queries and cancel requests —
 // goes through an in-process SSH server that permits only the DSN's address.
-func testDB(t *testing.T) *DB {
+func testDB(t *testing.T) *DB { return testDBNamed(t, "postgres") }
+
+// testDBNamed is testDB on another database of the same server.
+func testDBNamed(t *testing.T, database string) *DB {
 	t.Helper()
 
 	dsn := os.Getenv("SVIDOQ_TEST_PG_DSN")
 	if dsn == "" {
 		t.Skip("set SVIDOQ_TEST_PG_DSN to run postgres integration tests")
 	}
+
+	dsn = strings.TrimSuffix(dsn, "/postgres") + "/" + database
 
 	var via Transport
 

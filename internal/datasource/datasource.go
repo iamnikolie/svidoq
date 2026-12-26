@@ -71,5 +71,6 @@ type Datasource interface {
 	Tables(ctx context.Context, like string, opts QueryOpts) (*Result, error)
 	Describe(ctx context.Context, table string, opts QueryOpts) (*Result, error)
 	Explain(ctx context.Context, sql string, opts QueryOpts) (*Result, error)
+	Catalog(ctx context.Context, opts QueryOpts) (*Catalog, error)
 	Close() error
 }
