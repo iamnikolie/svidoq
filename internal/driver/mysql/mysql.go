@@ -305,7 +305,13 @@ func (d *DB) runReadOnly(ctx context.Context, query string, opts datasource.Quer
 
 	start := time.Now()
 
-	conn, err := d.db.Conn(ctx)
+	var conn *sql.Conn
+
+	err := datasource.RetryBusy(ctx, atConnectionLimit, func() (err error) {
+		conn, err = d.db.Conn(ctx)
+
+		return err
+	})
 	if err != nil {
 		return nil, connectError(err)
 	}
@@ -452,6 +458,19 @@ func (d *DB) queryError(ctx context.Context, err error, connID uint64, timeout t
 	}
 
 	return fmt.Errorf("%w (%s)", ctx.Err(), cause)
+}
+
+// atConnectionLimit reports a refusal that passes by itself: the login's own
+// limit (1203, 1226) or the server's (1040) is taken up at this moment.
+func atConnectionLimit(err error) bool {
+	var me *mysqldriver.MySQLError
+	if !errors.As(err, &me) {
+		return false
+	}
+
+	// 1226 also covers hourly quotas, which no short wait outlasts.
+	return me.Number == 1040 || me.Number == 1203 ||
+		me.Number == 1226 && strings.Contains(me.Message, "max_user_connections")
 }
 
 // connectError tells a server that has no such database (1049) from one that

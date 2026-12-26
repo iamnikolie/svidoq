@@ -13,9 +13,9 @@ import (
 var openSchema = registry.Open
 
 // maxParallel bounds how many schemas one command talks to at once. Each may
-// be an SSH login of its own, and sshd starts dropping unauthenticated
-// connections at ten.
-const maxParallel = 4
+// be an SSH login of its own, and a read-only login often has a limit of five
+// connections or so, which other commands need a share of.
+const maxParallel = 3
 
 // parallel runs fn for every index below n, at most maxParallel at a time.
 func parallel(n int, fn func(i int)) {
